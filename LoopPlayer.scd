@@ -25,37 +25,76 @@ module = (
             SynthDef(("loopTrack" ++ ch).asSymbol, {
                 arg buf = 0, amp = 0.75, tone = 16000,
                     useXfade = 1, xfade = 1.5,
-                    runGate = 1, pauseGate = 1, fadeLevel = 1.0;
+                    runGate = 1, pauseGate = 1, fadeLevel = 1.0,
+                    seekPos = 0.0, t_seek = 0;
 
-                var dur, xf, step, trig, trigA, trigB, hold;
-                var envA, envB, voiceA, voiceB, xfadeSig, gaplessSig;
-                var sig, startEnv, pauseEnv, timerGain;
+                var numFrames, bufSR, dur, xf, step;
+                var startEnv, pauseEnv, timerGain, playOn, rate, seekRate;
+                var seekDip, seekTrig, seekMask;
+                var gaplessTargetSec, gaplessTargetFrame, gaplessSig, gaplessPos;
+                var xfTargetSec, xfTargetFrame, xfPos, wrapTrig, curVoice, hasTail;
+                var voiceStartFrame, trigA, trigB, voiceA, voiceB;
+                var xfFrac, curGain, tailGain, gainA, gainB, xfadeSig;
+                var sig, activePos, activeDur;
 
-                gaplessSig = PlayBuf.ar(ch, buf, BufRateScale.kr(buf), loop: 1);
-
-                dur   = BufDur.kr(buf).max(0.2);
-                xf    = xfade.clip(0.05, dur * 0.45);
-                step  = (dur - xf).max(0.1);
-                trig  = Impulse.ar(1.0 / step);
-                trigA = PulseDivider.ar(trig, 2, 1);
-                trigB = PulseDivider.ar(trig, 2, 0);
-                hold  = (dur - (2 * xf)).max(0.001);
-
-                envA     = EnvGen.ar(Env([0, 1, 1, 0], [xf, hold, xf], \lin), trigA).max(0).sqrt;
-                envB     = EnvGen.ar(Env([0, 1, 1, 0], [xf, hold, xf], \lin), trigB).max(0).sqrt;
-                voiceA   = PlayBuf.ar(ch, buf, BufRateScale.kr(buf), trigA, 0, 0) * envA;
-                voiceB   = PlayBuf.ar(ch, buf, BufRateScale.kr(buf), trigB, 0, 0) * envB;
-                xfadeSig = voiceA + voiceB;
-
-                sig = SelectX.ar(useXfade.lag(0.1), [gaplessSig, xfadeSig]);
-                if(ch == 1) { sig = sig ! 2; };
+                numFrames = BufFrames.kr(buf).max(2);
+                bufSR     = BufSampleRate.kr(buf).max(1);
+                dur       = (numFrames / bufSR).max(0.2);
+                xf        = xfade.clip(0.05, dur * 0.45);
+                step      = (dur - xf).max(0.1);
 
                 startEnv  = EnvGen.kr(Env.asr(0.06, 1.0, 0.12), runGate, doneAction: 2);
                 pauseEnv  = EnvGen.kr(Env.asr(0.04, 1.0, 0.04), pauseGate);
                 timerGain = Lag.kr(fadeLevel.clip(0.0, 1.0), 0.6);
 
+                // De-click dip on seek: fade to 0 in 8ms, jump playhead, fade back in 12ms
+                seekDip  = EnvGen.kr(Env([1, 0, 1], [0.008, 0.012], \lin), t_seek);
+                seekTrig = TDelay.kr(t_seek, 0.008);
+                seekMask = 1 - Trig1.kr(seekTrig, ControlDur.ir * 2.5);
+
+                playOn   = (pauseEnv > 0.0001);
+                seekRate = (playOn + seekTrig).clip(0, 1);
+                rate     = BufRateScale.kr(buf) * seekRate;
+
+                // 1. Gapless loop
+                gaplessTargetSec   = seekPos.clip(0.0, 1.0) * (dur - 0.02).max(0.0);
+                gaplessTargetFrame = (gaplessTargetSec * bufSR).clip(0, numFrames - 1);
+                gaplessSig = PlayBuf.ar(ch, buf, rate, seekTrig, gaplessTargetFrame, loop: 1);
+                gaplessPos = Phasor.kr(seekTrig, playOn * ControlDur.ir, 0, dur, gaplessTargetSec);
+
+                // 2. Equal-power crossfade loop (pause- & seek-aware)
+                xfTargetSec   = seekPos.clip(0.0, 1.0) * (step - 0.02).max(0.0);
+                xfTargetFrame = (xfTargetSec * bufSR).clip(0, numFrames - 1);
+                xfPos         = Phasor.kr(seekTrig, playOn * ControlDur.ir, 0, step, xfTargetSec);
+
+                wrapTrig = (HPZ1.kr(xfPos) < -0.02) * seekMask;
+                curVoice = ToggleFF.kr(wrapTrig);
+                hasTail  = SetResetFF.kr(wrapTrig, seekTrig + Impulse.kr(0));
+
+                voiceStartFrame = Select.kr(wrapTrig > 0, [xfTargetFrame, 0]);
+                trigA = (wrapTrig * (1 - curVoice)) + (seekTrig * (1 - curVoice));
+                trigB = (wrapTrig * curVoice) + (seekTrig * curVoice);
+
+                voiceA = PlayBuf.ar(ch, buf, rate, trigA, voiceStartFrame, loop: 0);
+                voiceB = PlayBuf.ar(ch, buf, rate, trigB, voiceStartFrame, loop: 0);
+
+                xfFrac   = (xfPos / xf).clip(0.0, 1.0);
+                curGain  = Select.kr(hasTail, [1.0, sin(xfFrac * 0.5pi)]);
+                tailGain = Select.kr(hasTail, [0.0, cos(xfFrac * 0.5pi)]);
+                gainA    = Select.kr(curVoice, [curGain, tailGain]);
+                gainB    = Select.kr(curVoice, [tailGain, curGain]);
+
+                xfadeSig = (voiceA * K2A.ar(gainA)) + (voiceB * K2A.ar(gainB));
+
+                sig = SelectX.ar(useXfade.lag(0.1), [gaplessSig, xfadeSig]);
+                if(ch == 1) { sig = sig ! 2; };
+
                 sig = LPF.ar(LeakDC.ar(sig), tone.lag(0.15));
-                sig = Limiter.ar(sig * amp.lag(0.1) * startEnv * pauseEnv * timerGain, 0.92);
+                sig = Limiter.ar(sig * amp.lag(0.1) * startEnv * pauseEnv * timerGain * seekDip, 0.92);
+
+                activePos = Select.kr(useXfade > 0.5, [gaplessPos, xfPos]);
+                activeDur = Select.kr(useXfade > 0.5, [dur, step]);
+                SendReply.kr(Impulse.kr(10), '/loopPlayerPos', [activePos, activeDur]);
 
                 Out.ar(0, sig);
             }).add;
@@ -69,15 +108,21 @@ module = (
         var scriptDir, configFilePath, initialPath;
         var categories, filesByCat, currentCatIdx, currentFiles;
         var statusLabel, pathField, catPopup, soundList, minDisplay, timeLabel;
-        var btnPlayResume, btnStartStop;
+        var btnStart, btnPauseResume, btnStop;
+        var seekRow, seekSlider, trackTimeLabel, volSlider, toneSlider;
         var durationMin, remainingSec, timerTask, isRunning, isPaused;
-        var currentSynth, currentBuf, ampVal, toneVal, useXfadeVal;
+        var currentSynth, currentBuf, activeSynths, activeBufs, loadToken;
+        var ampVal, toneVal, useXfadeVal;
+        var trackDurSec, trackPosSec, isScrubbing, lastSeekTime, posOscFunc;
         var playingCat, playingTitle;
+        var onStateChange, onStopAll;
         var quoteChar, bslashChar, fslashChar;
         var sanitizePath, getBaseName, getFileTitle, isDirEntry;
-        var readConfig, writeConfig, formatRemaining, computeFadeLevel;
+        var readConfig, writeConfig, formatRemaining, formatTrackTime, computeFadeLevel;
+        var updateSeekDisplay, sendSeekToSynth, notifyStateChange;
         var updateTransportButtons, refreshDurationLabel, populateSounds, loadLibrary;
-        var stopPlayback, tickTimer, startNewSession, handleStartStop, handlePlayResume;
+        var stopPlayback, tickTimer, restartCurrentTrack, startNewSession;
+        var handleStart, handleStop, handlePauseResume;
 
         categories    = [];
         filesByCat    = Dictionary.new;
@@ -90,11 +135,22 @@ module = (
         isPaused      = false;
         currentSynth  = nil;
         currentBuf    = nil;
+        activeSynths  = List.new;
+        activeBufs    = List.new;
+        loadToken     = 0;
         ampVal        = 0.75;
         toneVal       = 16000;
         useXfadeVal   = 1;
+        trackDurSec   = 0.0;
+        trackPosSec   = 0.0;
+        isScrubbing   = false;
+        lastSeekTime  = 0.0;
+        posOscFunc    = nil;
         playingCat    = "";
         playingTitle  = "";
+
+        onStateChange = if(opts.notNil) { opts[\onStateChange] } { nil };
+        onStopAll     = if(opts.notNil) { opts[\onStopAll] } { nil };
 
         quoteChar  = 34.asAscii;
         bslashChar = 92.asAscii;
@@ -181,24 +237,74 @@ module = (
             mStr ++ ":" ++ sStr;
         };
 
+        formatTrackTime = { |sec|
+            var s = sec.max(0).floor.asInteger;
+            var hrs = s.div(3600);
+            var mins = s.div(60).mod(60);
+            var secs = s.mod(60);
+            var mStr = if(mins < 10) { "0" ++ mins } { mins.asString };
+            var sStr = if(secs < 10) { "0" ++ secs } { secs.asString };
+            if(hrs > 0) {
+                hrs.asString ++ ":" ++ mStr ++ ":" ++ sStr;
+            } {
+                mStr ++ ":" ++ sStr;
+            };
+        };
+
         computeFadeLevel = { |secLeft|
             if(secLeft > 120.0) { 1.0 } { (secLeft / 120.0).clip(0.0, 1.0) };
         };
 
-        updateTransportButtons = {
-            if(isRunning.not) {
-                btnPlayResume.states = [["Play / Resume", Color.black, Color(0.82, 0.95, 0.85)]];
-                btnStartStop.states  = [["Start", Color.white, Color(0.22, 0.52, 0.28)]];
+        updateSeekDisplay = { |posSec, durSec|
+            if(durSec > 0.0) {
+                var norm = (posSec / durSec).clip(0.0, 1.0);
+                if(isScrubbing.not) { seekSlider.value = norm; };
+                trackTimeLabel.string = formatTrackTime.value(posSec) ++ " / " ++ formatTrackTime.value(durSec);
             } {
-                if(isPaused) {
-                    btnPlayResume.states = [["Resume", Color.black, Color(0.82, 0.95, 0.85)]];
-                } {
-                    btnPlayResume.states = [["Pause", Color.black, Color(0.98, 0.92, 0.72)]];
-                };
-                btnStartStop.states = [["Stop", Color.white, Color(0.68, 0.22, 0.22)]];
+                seekSlider.value = 0.0;
+                trackTimeLabel.string = "00:00 / --:--";
             };
-            btnPlayResume.value = 0;
-            btnStartStop.value  = 0;
+        };
+
+        sendSeekToSynth = { |normPos|
+            var clamped = normPos.clip(0.0, 1.0);
+            if(isRunning and: { currentSynth.notNil }) {
+                lastSeekTime = Main.elapsedTime;
+                trackPosSec  = clamped * trackDurSec;
+                currentSynth.set(\seekPos, clamped, \t_seek, 1);
+                if(trackDurSec > 0.0) {
+                    trackTimeLabel.string = formatTrackTime.value(trackPosSec) ++ " / " ++ formatTrackTime.value(trackDurSec);
+                };
+            };
+        };
+
+        notifyStateChange = {
+            if(onStateChange.notNil) { onStateChange.value; };
+        };
+
+        updateTransportButtons = {
+            if(parent.isClosed.not) {
+                btnStart.states = [["Start", Color.white, Color(0.22, 0.52, 0.28)]];
+                btnStart.enabled = true;
+                btnStart.value = 0;
+
+                if(isRunning.not) {
+                    btnPauseResume.states = [["Pause / Resume", Color(0.45, 0.45, 0.45), Color(0.86, 0.86, 0.86)]];
+                    btnPauseResume.enabled = false;
+                    btnStop.states = [["Stop", Color.white, Color(0.58, 0.34, 0.34)]];
+                } {
+                    if(isPaused) {
+                        btnPauseResume.states = [["Resume", Color.black, Color(0.82, 0.95, 0.85)]];
+                    } {
+                        btnPauseResume.states = [["Pause", Color.black, Color(0.98, 0.92, 0.72)]];
+                    };
+                    btnPauseResume.enabled = true;
+                    btnStop.states = [["Stop", Color.white, Color(0.68, 0.22, 0.22)]];
+                };
+                btnPauseResume.value = 0;
+                btnStop.enabled = true;
+                btnStop.value = 0;
+            };
         };
 
         refreshDurationLabel = {
@@ -298,23 +404,49 @@ module = (
             };
         };
 
-        stopPlayback = { |statusMsg = "Stopped"|
+        stopPlayback = { |statusMsg = "Stopped", notifyAll = false|
+            var synthsToStop, bufsToFree;
+            loadToken = loadToken + 1;
             if(timerTask.notNil) { timerTask.stop; timerTask = nil; };
-            isRunning = false;
-            isPaused  = false;
-            if(currentSynth.notNil) {
-                currentSynth.set(\runGate, 0);
-                currentSynth = nil;
+            isRunning   = false;
+            isPaused    = false;
+            isScrubbing = false;
+            trackDurSec = 0.0;
+            trackPosSec = 0.0;
+
+            synthsToStop = activeSynths.copy;
+            if(currentSynth.notNil and: { synthsToStop.includes(currentSynth).not }) {
+                synthsToStop.add(currentSynth);
             };
-            if(currentBuf.notNil) {
-                var b = currentBuf;
-                currentBuf = nil;
-                SystemClock.sched(0.25, { b.free; nil });
+            activeSynths.clear;
+            currentSynth = nil;
+            synthsToStop.do { |syn|
+                try { syn.set(\runGate, 0); };
             };
+
+            bufsToFree = activeBufs.copy;
+            if(currentBuf.notNil and: { bufsToFree.includes(currentBuf).not }) {
+                bufsToFree.add(currentBuf);
+            };
+            activeBufs.clear;
+            currentBuf = nil;
+            if(bufsToFree.notEmpty) {
+                SystemClock.sched(0.25, {
+                    bufsToFree.do { |b| try { b.free; }; };
+                    nil;
+                });
+            };
+
             remainingSec = durationMin * 60.0;
-            statusLabel.string = statusMsg;
-            updateTransportButtons.value;
-            refreshDurationLabel.value;
+            if(parent.isClosed.not) {
+                statusLabel.string = statusMsg;
+                seekSlider.enabled = false;
+                updateSeekDisplay.value(0.0, 0.0);
+                updateTransportButtons.value;
+                refreshDurationLabel.value;
+            };
+            if(notifyAll and: { onStopAll.notNil }) { onStopAll.value; };
+            notifyStateChange.value;
         };
 
         tickTimer = {
@@ -325,18 +457,57 @@ module = (
                     if(isRunning and: { isPaused.not }) {
                         remainingSec = (remainingSec - 1.0).max(0.0);
                         defer {
-                            if(currentSynth.notNil) {
-                                currentSynth.set(\fadeLevel, computeFadeLevel.value(remainingSec));
+                            if(parent.isClosed.not) {
+                                if(currentSynth.notNil) {
+                                    currentSynth.set(\fadeLevel, computeFadeLevel.value(remainingSec));
+                                };
+                                timeLabel.string = "Left: " ++ formatRemaining.value(remainingSec)
+                                    ++ if(remainingSec <= 120.0) { " [FADING]" } { " (fade 2m)" };
                             };
-                            timeLabel.string = "Left: " ++ formatRemaining.value(remainingSec)
-                                ++ if(remainingSec <= 120.0) { " [FADING]" } { " (fade 2m)" };
                         };
                         if(remainingSec <= 0.0) {
-                            defer { stopPlayback.value("Completed (" ++ durationMin ++ " min)"); };
+                            defer {
+                                if(parent.isClosed.not) {
+                                    stopPlayback.value("Completed (" ++ durationMin ++ " min)");
+                                };
+                            };
                         };
                     };
                 };
             }).start;
+        };
+
+        restartCurrentTrack = {
+            if(isRunning and: { currentSynth.notNil }) {
+                var totalSec = durationMin * 60.0;
+                var wasPaused = isPaused;
+                var syn = currentSynth;
+                remainingSec = totalSec;
+                trackPosSec  = 0.0;
+                isPaused     = false;
+                isScrubbing  = false;
+                lastSeekTime = Main.elapsedTime;
+
+                if(wasPaused) {
+                    // Jump silently to 00:00 while still muted, then release pauseGate
+                    syn.set(\seekPos, 0.0, \t_seek, 1, \fadeLevel, computeFadeLevel.value(totalSec));
+                    SystemClock.sched(0.015, {
+                        if(isRunning and: { isPaused.not } and: { currentSynth === syn }) {
+                            syn.set(\pauseGate, 1);
+                        };
+                        nil;
+                    });
+                } {
+                    syn.set(\seekPos, 0.0, \t_seek, 1, \pauseGate, 1, \fadeLevel, computeFadeLevel.value(totalSec));
+                };
+
+                updateSeekDisplay.value(0.0, trackDurSec);
+                statusLabel.string = "Playing [" ++ playingCat ++ "]: " ++ playingTitle;
+                updateTransportButtons.value;
+                refreshDurationLabel.value;
+                tickTimer.value;
+                notifyStateChange.value;
+            };
         };
 
         startNewSession = {
@@ -352,38 +523,53 @@ module = (
                     updateTransportButtons.value;
                 } {
                     var selected = currentFiles[soundList.value.clip(0, currentFiles.size - 1)];
-                    stopPlayback.value("Loading: " ++ selected[\title] ++ "...");
+                    var myToken;
+                    stopPlayback.value("Loading: " ++ selected[\title] ++ "...", false);
+                    myToken = loadToken;
 
                     Buffer.read(s, selected[\path], action: { |buf|
                         var defName;
                         defer {
-                            if(parent.isClosed) {
+                            if(parent.isClosed or: { myToken != loadToken }) {
                                 buf.free;
                             } {
                                 var totalSec = durationMin * 60.0;
+                                var rawDur = (buf.numFrames / (buf.sampleRate.max(1))).max(0.2);
+                                var xfSec  = 1.5.clip(0.05, rawDur * 0.45);
+                                var syn;
                                 currentBuf = buf;
+                                activeBufs.add(buf);
                                 defName = ("loopTrack" ++ buf.numChannels.clip(1, 2)).asSymbol;
 
-                                currentSynth = Synth(defName, [
+                                syn = Synth(defName, [
                                     \buf,       buf.bufnum,
                                     \amp,       ampVal,
                                     \tone,      toneVal,
                                     \useXfade,  useXfadeVal,
                                     \runGate,   1,
                                     \pauseGate, 1,
-                                    \fadeLevel, computeFadeLevel.value(totalSec)
+                                    \fadeLevel, computeFadeLevel.value(totalSec),
+                                    \seekPos,   0.0
                                 ]);
+                                currentSynth = syn;
+                                activeSynths.add(syn);
 
                                 remainingSec = totalSec;
+                                trackDurSec  = if(useXfadeVal == 1) { (rawDur - xfSec).max(0.1) } { rawDur };
+                                trackPosSec  = 0.0;
                                 isRunning    = true;
                                 isPaused     = false;
+                                isScrubbing  = false;
                                 playingCat   = catName;
                                 playingTitle = selected[\title];
 
+                                seekSlider.enabled = true;
+                                updateSeekDisplay.value(0.0, trackDurSec);
                                 statusLabel.string = "Playing [" ++ playingCat ++ "]: " ++ playingTitle;
                                 updateTransportButtons.value;
                                 refreshDurationLabel.value;
                                 tickTimer.value;
+                                notifyStateChange.value;
                             };
                         };
                     });
@@ -391,14 +577,20 @@ module = (
             };
         };
 
-        handleStartStop = {
-            if(isRunning.not) { startNewSession.value; } { stopPlayback.value("Stopped"); };
+        handleStart = {
+            if(isRunning) {
+                restartCurrentTrack.value;
+            } {
+                startNewSession.value;
+            };
         };
 
-        handlePlayResume = {
-            if(isRunning.not) {
-                startNewSession.value;
-            } {
+        handleStop = {
+            stopPlayback.value("Stopped", true);
+        };
+
+        handlePauseResume = {
+            if(isRunning) {
                 if(isPaused) {
                     isPaused = false;
                     if(currentSynth.notNil) { currentSynth.set(\pauseGate, 1); };
@@ -410,6 +602,7 @@ module = (
                     statusLabel.string = "Paused [" ++ playingCat ++ "]: " ++ playingTitle;
                     updateTransportButtons.value;
                 };
+                notifyStateChange.value;
             };
         };
 
@@ -450,9 +643,21 @@ module = (
         StaticText(parent, 462@20).string_("2. Sound (.ogg / .flac):").font_(Font("Arial", 11, true));
         soundList = ListView(parent, 462@185)
             .font_(Font("Arial", 11))
-            .enterKeyAction_({ startNewSession.value; })
+            .enterKeyAction_({
+                if(isRunning) {
+                    statusLabel.string = "Press Stop before changing track (current: " ++ playingTitle ++ ")";
+                } {
+                    startNewSession.value;
+                };
+            })
             .mouseDownAction_({ |view, x, y, mod, btn, clickCount|
-                if(clickCount == 2) { startNewSession.value; };
+                if(clickCount == 2) {
+                    if(isRunning) {
+                        statusLabel.string = "Press Stop before changing track (current: " ++ playingTitle ++ ")";
+                    } {
+                        startNewSession.value;
+                    };
+                };
             });
 
         // 3. Durata (-5 / +5 min, default 60, minimo 5, fade-out ultimi 2 min)
@@ -476,38 +681,105 @@ module = (
             .align_(\right)
             .font_(Font("Arial", 10));
 
-        // 4. Pulsanti affiancati e allineati (226 + 10 + 226 = 462 px)
-        btnPlayResume = Button(parent, 226@36)
-            .states_([["Play / Resume", Color.black, Color(0.82, 0.95, 0.85)]])
-            .font_(Font("Arial", 11, true))
-            .action_(handlePlayResume);
-
-        btnStartStop = Button(parent, 226@36)
+        // 4. Pulsanti di trasporto (147 + 10 + 148 + 10 + 147 = 462 px)
+        btnStart = Button(parent, 147@36)
             .states_([["Start", Color.white, Color(0.22, 0.52, 0.28)]])
             .font_(Font("Arial", 11, true))
-            .action_(handleStartStop);
+            .action_(handleStart);
 
-        // Controlli audio
-        EZSlider(parent, 462@24, "Volume",
+        btnPauseResume = Button(parent, 148@36)
+            .states_([["Pause / Resume", Color(0.45, 0.45, 0.45), Color(0.86, 0.86, 0.86)]])
+            .font_(Font("Arial", 11, true))
+            .enabled_(false)
+            .action_(handlePauseResume);
+
+        btnStop = Button(parent, 147@36)
+            .states_([["Stop", Color.white, Color(0.58, 0.34, 0.34)]])
+            .font_(Font("Arial", 11, true))
+            .action_(handleStop);
+
+        // Barra di scorrimento riproduzione audio (allineata a Volume e Tone: 76 | 6 | 282 | 6 | 92 = 462 px)
+        seekRow = CompositeView(parent, 462@24);
+        StaticText(seekRow, Rect(0, 0, 76, 24))
+            .string_("Position")
+            .align_(\right);
+
+        seekSlider = Slider(seekRow, Rect(82, 0, 282, 24))
+            .value_(0.0)
+            .enabled_(false)
+            .mouseDownAction_({ |sl|
+                if(isRunning) { isScrubbing = true; };
+            })
+            .mouseUpAction_({ |sl|
+                if(isRunning) {
+                    isScrubbing = false;
+                    sendSeekToSynth.value(sl.value);
+                };
+            })
+            .action_({ |sl|
+                if(isRunning) {
+                    if(isScrubbing) {
+                        var previewSec = sl.value * trackDurSec;
+                        if(trackDurSec > 0.0) {
+                            trackTimeLabel.string = formatTrackTime.value(previewSec) ++ " / " ++ formatTrackTime.value(trackDurSec);
+                        };
+                        if((Main.elapsedTime - lastSeekTime) >= 0.10) {
+                            sendSeekToSynth.value(sl.value);
+                        };
+                    } {
+                        sendSeekToSynth.value(sl.value);
+                    };
+                };
+            });
+
+        trackTimeLabel = StaticText(seekRow, Rect(370, 0, 92, 24))
+            .string_("00:00 / --:--")
+            .align_(\center)
+            .font_(Font("Arial", 10));
+
+        // Controlli audio (stessa geometria: labelWidth 76, gap 6, slider 282, gap 6, numberWidth 92)
+        volSlider = EZSlider(parent, 462@24, "Volume",
             ControlSpec(0, 1.0, \lin, 0.01, ampVal),
             { |ez|
                 ampVal = ez.value;
                 if(currentSynth.notNil) { currentSynth.set(\amp, ampVal); };
-            }, labelWidth: 95);
+            },
+            labelWidth: 76, numberWidth: 92, gap: 6@0, margin: 0@0);
 
-        EZSlider(parent, 462@24, "Tone (Hz)",
+        toneSlider = EZSlider(parent, 462@24, "Tone (Hz)",
             ControlSpec(400, 16000, \exp, 1, toneVal),
             { |ez|
                 toneVal = ez.value;
                 if(currentSynth.notNil) { currentSynth.set(\tone, toneVal); };
-            }, labelWidth: 95);
+            },
+            labelWidth: 76, numberWidth: 92, gap: 6@0, margin: 0@0);
 
         CheckBox(parent, 462@22, "Equal-power crossfade on loop boundary (1.5s)")
             .value_(true)
             .action_({ |cb|
                 useXfadeVal = cb.value.asInteger;
-                if(currentSynth.notNil) { currentSynth.set(\useXfade, useXfadeVal); };
+                if(currentSynth.notNil) {
+                    var normPos = if(trackDurSec > 0.0) { (trackPosSec / trackDurSec).clip(0.0, 1.0) } { 0.0 };
+                    currentSynth.set(\useXfade, useXfadeVal);
+                    if(isRunning) { sendSeekToSynth.value(normPos); };
+                };
             });
+
+        posOscFunc = OSCFunc({ |msg|
+            if(currentSynth.notNil and: { msg[1] == currentSynth.nodeID }) {
+                var pos = msg[3];
+                var dur = msg[4];
+                if((Main.elapsedTime - lastSeekTime) >= 0.15) {
+                    defer {
+                        if(parent.isClosed.not and: { isRunning } and: { isScrubbing.not }) {
+                            trackPosSec = pos;
+                            trackDurSec = dur;
+                            updateSeekDisplay.value(pos, dur);
+                        };
+                    };
+                };
+            };
+        }, '/loopPlayerPos', s.addr);
 
         // Caricamento iniziale del percorso
         initialPath = readConfig.value;
@@ -523,16 +795,22 @@ module = (
         loadLibrary.value(initialPath, false);
 
         (
+            isRunning: { isRunning },
+            stop: {
+                stopPlayback.value("Stopped", false);
+            },
             pause: {
                 if(isRunning and: { isPaused.not }) {
                     isPaused = true;
                     if(currentSynth.notNil) { currentSynth.set(\pauseGate, 0); };
                     statusLabel.string = "Paused [" ++ playingCat ++ "]: " ++ playingTitle;
                     updateTransportButtons.value;
+                    notifyStateChange.value;
                 };
             },
             cleanup: {
-                stopPlayback.value("Closed");
+                if(posOscFunc.notNil) { posOscFunc.free; posOscFunc = nil; };
+                stopPlayback.value("Closed", false);
             }
         );
     }
@@ -553,7 +831,7 @@ if(~resonanceLabLoading.isNil) {
             } {
                 "Loop Player";
             };
-            var win = Window(makeAppTitle.value(rawName), Rect(200, 120, 490, 535)).front;
+            var win = Window(makeAppTitle.value(rawName), Rect(200, 120, 490, 545)).front;
             var ctrl = module[\buildUI].value(win.view, (configDir: moduleDir));
             win.onClose = { ctrl[\cleanup].value; };
             CmdPeriod.doOnce({ if(win.isClosed.not) { win.close; }; });

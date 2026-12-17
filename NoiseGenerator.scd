@@ -8,7 +8,7 @@ module = (
             arg ampBrown = 0.62, ampPink = 0.14, ampWhite = 0.0,
                 ampRain = 0.0, ampWind = 0.0, ampUnderwater = 0.0,
                 ampOcean = 0.18, ampUniverse = 0.0,
-                masterTone = 2600, masterAmp = 0.75, muted = 0;
+                masterTone = 2600, masterAmp = 0.75, muted = 0, fadeLevel = 1.0;
 
             var brown, pink, white;
             var rainMod, rainSheet, rainMist, rainPatter, rain;
@@ -16,7 +16,7 @@ module = (
             var subMod, uwBed, bTrig, bDur, bFreq0, bEnv, bSweep, bFreq, bubbles, underwater;
             var wave1Lfo, wave2Lfo, wave1, wave2, oceanDeep, oceanFoam, ocean;
             var u1, u2, u3, u4, u5, nebula, spaceSub, uRaw, universe;
-            var sig;
+            var sig, timerGain;
 
             // 1. BROWN NOISE (deep -6 dB/oct warmth, DC-free)
             brown = LPF.ar(LeakDC.ar(BrownNoise.ar([1, 1])), 1400) * 0.85;
@@ -87,27 +87,192 @@ module = (
                 + (ocean      * ampOcean.lag(0.35))
                 + (universe   * ampUniverse.lag(0.35));
 
-            // Global warmth filter + Master Volume + Safety Limiter
+            // Global warmth filter + Master Volume + Timer Fade + Safety Limiter
+            timerGain = Lag.kr(fadeLevel.clip(0.0, 1.0), 0.6);
             sig = LPF.ar(LeakDC.ar(sig), masterTone.lag(0.35));
-            sig = Limiter.ar(sig * masterAmp.lag(0.15) * (1 - muted).lag(0.08), 0.92);
+            sig = Limiter.ar(sig * masterAmp.lag(0.15) * (1 - muted).lag(0.08) * timerGain, 0.92);
 
             Out.ar(0, sig);
         }).add;
     },
 
     buildUI: { |parent, opts|
-        var sliders, toneSlider, modeLabel, applyPreset, muteBtn;
-        var isMuted, mixerSynth;
+        var sliders, toneSlider, modeLabel, applyPreset;
+        var minDisplay, timeLabel, btnStart, btnPauseResume, btnStop;
+        var startMuted, mixerSynth, onStateChange, onStopAll;
+        var durationMin, remainingSec, timerTask, isRunning, isPaused;
+        var activeModeName, statusSuffix;
+        var formatRemaining, computeFadeLevel, refreshModeLabel, notifyStateChange;
+        var updateTransportButtons, refreshDurationLabel, tickTimer;
+        var stopSession, startNewSession, handleStart, handleStop, handlePauseResume;
 
-        isMuted = if(opts.notNil and: { opts[\startMuted].notNil }) {
+        startMuted = if(opts.notNil and: { opts[\startMuted].notNil }) {
             opts[\startMuted].booleanValue;
         } {
             false;
         };
+        onStateChange = if(opts.notNil) { opts[\onStateChange] } { nil };
+        onStopAll     = if(opts.notNil) { opts[\onStopAll] } { nil };
 
-        mixerSynth = Synth(\soundscapeMixer, [\muted, isMuted.asInteger]);
+        durationMin    = 60;
+        remainingSec   = durationMin * 60.0;
+        timerTask      = nil;
+        isRunning      = false;
+        isPaused       = false;
+        activeModeName = "Relax (Default)";
+        statusSuffix   = "";
 
-        parent.decorator = FlowLayout(parent.bounds.moveTo(0, 0), 16@14, 10@8);
+        mixerSynth = Synth(\soundscapeMixer, [\muted, startMuted.asInteger, \fadeLevel, 1.0]);
+
+        formatRemaining = { |sec|
+            var s = sec.max(0).round(1).asInteger;
+            var mins = s.div(60);
+            var secs = s.mod(60);
+            var mStr = if(mins < 10) { "0" ++ mins } { mins.asString };
+            var sStr = if(secs < 10) { "0" ++ secs } { secs.asString };
+            mStr ++ ":" ++ sStr;
+        };
+
+        computeFadeLevel = { |secLeft|
+            if(secLeft > 120.0) { 1.0 } { (secLeft / 120.0).clip(0.0, 1.0) };
+        };
+
+        notifyStateChange = {
+            if(onStateChange.notNil) { onStateChange.value; };
+        };
+
+        refreshModeLabel = {
+            if(parent.isClosed.not) {
+                modeLabel.string = "Active Mode: " ++ activeModeName ++ statusSuffix;
+            };
+        };
+
+        updateTransportButtons = {
+            if(parent.isClosed.not) {
+                btnStart.states = [["Start", Color.white, Color(0.22, 0.52, 0.28)]];
+                btnStart.enabled = true;
+                btnStart.value = 0;
+
+                if(isRunning.not) {
+                    btnPauseResume.states = [["Pause / Resume", Color(0.45, 0.45, 0.45), Color(0.86, 0.86, 0.86)]];
+                    btnPauseResume.enabled = false;
+                    btnStop.states = [["Stop", Color.white, Color(0.58, 0.34, 0.34)]];
+                } {
+                    if(isPaused) {
+                        btnPauseResume.states = [["Resume", Color.black, Color(0.82, 0.95, 0.85)]];
+                    } {
+                        btnPauseResume.states = [["Pause", Color.black, Color(0.98, 0.92, 0.72)]];
+                    };
+                    btnPauseResume.enabled = true;
+                    btnStop.states = [["Stop", Color.white, Color(0.68, 0.22, 0.22)]];
+                };
+                btnPauseResume.value = 0;
+                btnStop.enabled = true;
+                btnStop.value = 0;
+            };
+        };
+
+        refreshDurationLabel = {
+            if(parent.isClosed.not) {
+                minDisplay.string = durationMin.asString ++ " min";
+                if(isRunning.not) { remainingSec = durationMin * 60.0; };
+                timeLabel.string = "Left: " ++ formatRemaining.value(remainingSec)
+                    ++ if(isRunning and: { remainingSec <= 120.0 }) { " [FADING]" } { " (fade 2m)" };
+            };
+            if(isRunning and: { mixerSynth.notNil }) {
+                mixerSynth.set(\fadeLevel, computeFadeLevel.value(remainingSec));
+            };
+        };
+
+        stopSession = { |suffix = " [Stopped]", notifyAll = false|
+            if(timerTask.notNil) { timerTask.stop; timerTask = nil; };
+            isRunning = false;
+            isPaused  = false;
+            if(mixerSynth.notNil) {
+                mixerSynth.set(\muted, 1, \fadeLevel, 1.0);
+            };
+            remainingSec = durationMin * 60.0;
+            statusSuffix = suffix;
+            refreshModeLabel.value;
+            updateTransportButtons.value;
+            refreshDurationLabel.value;
+            if(notifyAll and: { onStopAll.notNil }) { onStopAll.value; };
+            notifyStateChange.value;
+        };
+
+        tickTimer = {
+            if(timerTask.notNil) { timerTask.stop; timerTask = nil; };
+            timerTask = Task({
+                while { isRunning } {
+                    1.0.wait;
+                    if(isRunning and: { isPaused.not }) {
+                        remainingSec = (remainingSec - 1.0).max(0.0);
+                        defer {
+                            if(parent.isClosed.not) {
+                                if(mixerSynth.notNil) {
+                                    mixerSynth.set(\fadeLevel, computeFadeLevel.value(remainingSec));
+                                };
+                                timeLabel.string = "Left: " ++ formatRemaining.value(remainingSec)
+                                    ++ if(remainingSec <= 120.0) { " [FADING]" } { " (fade 2m)" };
+                            };
+                        };
+                        if(remainingSec <= 0.0) {
+                            defer {
+                                if(parent.isClosed.not) {
+                                    stopSession.value(" [Completed (" ++ durationMin ++ " min)]", false);
+                                };
+                            };
+                        };
+                    };
+                };
+            }).start;
+        };
+
+        startNewSession = {
+            var totalSec = durationMin * 60.0;
+            remainingSec = totalSec;
+            isRunning    = true;
+            isPaused     = false;
+            statusSuffix = "";
+            if(mixerSynth.notNil) {
+                mixerSynth.set(\muted, 0, \fadeLevel, computeFadeLevel.value(totalSec));
+            };
+            refreshModeLabel.value;
+            updateTransportButtons.value;
+            refreshDurationLabel.value;
+            tickTimer.value;
+            notifyStateChange.value;
+        };
+
+        handleStart = {
+            // Starts fresh or restarts from the beginning of the timer when paused/running
+            startNewSession.value;
+        };
+
+        handleStop = {
+            stopSession.value(" [Stopped]", true);
+        };
+
+        handlePauseResume = {
+            if(isRunning) {
+                if(isPaused) {
+                    isPaused = false;
+                    if(mixerSynth.notNil) { mixerSynth.set(\muted, 0); };
+                    statusSuffix = "";
+                    refreshModeLabel.value;
+                    updateTransportButtons.value;
+                } {
+                    isPaused = true;
+                    if(mixerSynth.notNil) { mixerSynth.set(\muted, 1); };
+                    statusSuffix = " [Paused]";
+                    refreshModeLabel.value;
+                    updateTransportButtons.value;
+                };
+                notifyStateChange.value;
+            };
+        };
+
+        parent.decorator = FlowLayout(parent.bounds.moveTo(0, 0), 16@12, 10@7);
 
         modeLabel = StaticText(parent, 458@22)
             .string_("Active Mode: Relax (Default)")
@@ -115,67 +280,75 @@ module = (
 
         sliders = IdentityDictionary.new;
 
-        sliders[\brown] = EZSlider(parent, 458@26, "Brown Noise",
+        sliders[\brown] = EZSlider(parent, 458@24, "Brown Noise",
             ControlSpec(0, 1.0, \lin, 0.01, 0.62),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\ampBrown, ez.value); };
-                modeLabel.string = "Active Mode: Custom";
+                activeModeName = "Custom";
+                refreshModeLabel.value;
             },
             labelWidth: 145);
 
-        sliders[\pink] = EZSlider(parent, 458@26, "Pink Noise",
+        sliders[\pink] = EZSlider(parent, 458@24, "Pink Noise",
             ControlSpec(0, 1.0, \lin, 0.01, 0.14),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\ampPink, ez.value); };
-                modeLabel.string = "Active Mode: Custom";
+                activeModeName = "Custom";
+                refreshModeLabel.value;
             },
             labelWidth: 145);
 
-        sliders[\white] = EZSlider(parent, 458@26, "White Noise",
+        sliders[\white] = EZSlider(parent, 458@24, "White Noise",
             ControlSpec(0, 1.0, \lin, 0.01, 0.0),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\ampWhite, ez.value); };
-                modeLabel.string = "Active Mode: Custom";
+                activeModeName = "Custom";
+                refreshModeLabel.value;
             },
             labelWidth: 145);
 
-        sliders[\rain] = EZSlider(parent, 458@26, "Rain",
+        sliders[\rain] = EZSlider(parent, 458@24, "Rain",
             ControlSpec(0, 1.0, \lin, 0.01, 0.0),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\ampRain, ez.value); };
-                modeLabel.string = "Active Mode: Custom";
+                activeModeName = "Custom";
+                refreshModeLabel.value;
             },
             labelWidth: 145);
 
-        sliders[\wind] = EZSlider(parent, 458@26, "Wind",
+        sliders[\wind] = EZSlider(parent, 458@24, "Wind",
             ControlSpec(0, 1.0, \lin, 0.01, 0.0),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\ampWind, ez.value); };
-                modeLabel.string = "Active Mode: Custom";
+                activeModeName = "Custom";
+                refreshModeLabel.value;
             },
             labelWidth: 145);
 
-        sliders[\underwater] = EZSlider(parent, 458@26, "Underwater",
+        sliders[\underwater] = EZSlider(parent, 458@24, "Underwater",
             ControlSpec(0, 1.0, \lin, 0.01, 0.0),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\ampUnderwater, ez.value); };
-                modeLabel.string = "Active Mode: Custom";
+                activeModeName = "Custom";
+                refreshModeLabel.value;
             },
             labelWidth: 145);
 
-        sliders[\ocean] = EZSlider(parent, 458@26, "Ocean Waves",
+        sliders[\ocean] = EZSlider(parent, 458@24, "Ocean Waves",
             ControlSpec(0, 1.0, \lin, 0.01, 0.18),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\ampOcean, ez.value); };
-                modeLabel.string = "Active Mode: Custom";
+                activeModeName = "Custom";
+                refreshModeLabel.value;
             },
             labelWidth: 145);
 
-        sliders[\universe] = EZSlider(parent, 458@26, "Universe",
+        sliders[\universe] = EZSlider(parent, 458@24, "Universe",
             ControlSpec(0, 1.0, \lin, 0.01, 0.0),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\ampUniverse, ez.value); };
-                modeLabel.string = "Active Mode: Custom";
+                activeModeName = "Custom";
+                refreshModeLabel.value;
             },
             labelWidth: 145);
 
@@ -184,15 +357,16 @@ module = (
             .string_("Master Controls")
             .font_(Font("Arial", 11, true));
 
-        toneSlider = EZSlider(parent, 458@26, "Master Tone (Hz)",
+        toneSlider = EZSlider(parent, 458@24, "Master Tone (Hz)",
             ControlSpec(400, 16000, \exp, 1, 2600),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\masterTone, ez.value); };
-                modeLabel.string = "Active Mode: Custom";
+                activeModeName = "Custom";
+                refreshModeLabel.value;
             },
             labelWidth: 145);
 
-        EZSlider(parent, 458@26, "Master Volume",
+        EZSlider(parent, 458@24, "Master Volume",
             ControlSpec(0, 1.0, \lin, 0.01, 0.75),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\masterAmp, ez.value); };
@@ -207,71 +381,122 @@ module = (
         applyPreset = { |name, dict, tone|
             sliders.keysValuesDo { |k, sl| sl.valueAction_(dict[k] ? 0.0); };
             toneSlider.valueAction_(tone);
-            modeLabel.string = "Active Mode: " ++ name;
+            activeModeName = name;
+            refreshModeLabel.value;
         };
 
         // Row 1: Relax, Focus, Underwater
-        Button(parent, 146@32)
+        Button(parent, 146@30)
             .states_([["Relax"]])
             .action_({
                 applyPreset.("Relax", (brown: 0.62, pink: 0.14, ocean: 0.18), 2600);
             });
 
-        Button(parent, 146@32)
+        Button(parent, 146@30)
             .states_([["Focus"]])
             .action_({
                 applyPreset.("Focus", (pink: 0.50, rain: 0.28, brown: 0.16, white: 0.08), 8500);
             });
 
-        Button(parent, 146@32)
+        Button(parent, 146@30)
             .states_([["Underwater"]])
             .action_({
                 applyPreset.("Underwater", (underwater: 0.72, brown: 0.30, ocean: 0.10), 1100);
             });
 
         // Row 2: Storm, Waves, Universe
-        Button(parent, 146@32)
+        Button(parent, 146@30)
             .states_([["Storm"]])
             .action_({
                 applyPreset.("Storm", (rain: 0.65, wind: 0.55, brown: 0.22, pink: 0.12), 5500);
             });
 
-        Button(parent, 146@32)
+        Button(parent, 146@30)
             .states_([["Waves"]])
             .action_({
                 applyPreset.("Waves", (ocean: 0.72, wind: 0.16, pink: 0.15, brown: 0.12), 4800);
             });
 
-        Button(parent, 146@32)
+        Button(parent, 146@30)
             .states_([["Universe"]])
             .action_({
                 applyPreset.("Universe", (universe: 0.68, brown: 0.24, underwater: 0.16, pink: 0.08), 3200);
             });
 
-        // Utility Row
-        Button(parent, 224@30)
+        // Timer Duration (-5 / +5 min, default 60, min 5, fade-out last 2 min)
+        // Width: 86 + 10 + 44 + 10 + 76 + 10 + 44 + 10 + 168 = 458 px
+        StaticText(parent, 86@26).string_("Duration:").font_(Font("Arial", 11, true));
+        Button(parent, 44@26).states_([["-5"]]).font_(Font("Arial", 11, true)).action_({
+            durationMin = (durationMin - 5).max(5);
+            if(isRunning) { remainingSec = (remainingSec - 300.0).max(5.0); };
+            refreshDurationLabel.value;
+        });
+        minDisplay = StaticText(parent, 76@26)
+            .string_("60 min")
+            .align_(\center)
+            .font_(Font("Arial", 12, true));
+        Button(parent, 44@26).states_([["+5"]]).font_(Font("Arial", 11, true)).action_({
+            durationMin = durationMin + 5;
+            if(isRunning) { remainingSec = remainingSec + 300.0; };
+            refreshDurationLabel.value;
+        });
+        timeLabel = StaticText(parent, 168@26)
+            .string_("Left: 60:00 (fade 2m)")
+            .align_(\right)
+            .font_(Font("Arial", 10));
+
+        // Transport Buttons (146 + 10 + 146 + 10 + 146 = 458 px)
+        btnStart = Button(parent, 146@34)
+            .states_([["Start", Color.white, Color(0.22, 0.52, 0.28)]])
+            .font_(Font("Arial", 11, true))
+            .action_(handleStart);
+
+        btnPauseResume = Button(parent, 146@34)
+            .states_([["Pause / Resume", Color(0.45, 0.45, 0.45), Color(0.86, 0.86, 0.86)]])
+            .font_(Font("Arial", 11, true))
+            .enabled_(false)
+            .action_(handlePauseResume);
+
+        btnStop = Button(parent, 146@34)
+            .states_([["Stop", Color.white, Color(0.58, 0.34, 0.34)]])
+            .font_(Font("Arial", 11, true))
+            .action_(handleStop);
+
+        // Reset Button
+        Button(parent, 458@26)
             .states_([["Reset All"]])
             .action_({
                 applyPreset.("Silent (Reset)", (), 14000);
             });
 
-        muteBtn = Button(parent, 224@30)
-            .states_([["Pause / Mute"], ["Resume Audio"]])
-            .value_(isMuted.asInteger)
-            .action_({ |btn|
-                isMuted = (btn.value == 1);
-                if(mixerSynth.notNil) { mixerSynth.set(\muted, isMuted.asInteger); };
-            });
+        if(startMuted) {
+            statusSuffix = " [Stopped]";
+            refreshModeLabel.value;
+            updateTransportButtons.value;
+            refreshDurationLabel.value;
+        } {
+            startNewSession.value;
+        };
 
         (
+            isRunning: { isRunning },
+            stop: {
+                stopSession.value(" [Stopped]", false);
+            },
             pause: {
-                if(isMuted.not) {
-                    isMuted = true;
+                if(isRunning and: { isPaused.not }) {
+                    isPaused = true;
                     if(mixerSynth.notNil) { mixerSynth.set(\muted, 1); };
-                    muteBtn.value = 1;
+                    statusSuffix = " [Paused]";
+                    refreshModeLabel.value;
+                    updateTransportButtons.value;
+                    notifyStateChange.value;
                 };
             },
             cleanup: {
+                if(timerTask.notNil) { timerTask.stop; timerTask = nil; };
+                isRunning = false;
+                isPaused  = false;
                 if(mixerSynth.notNil) { mixerSynth.free; mixerSynth = nil; };
             }
         );
@@ -288,7 +513,7 @@ if(~resonanceLabLoading.isNil) {
         s.sync;
 
         defer {
-            var win = Window("Soundscape Mixer (Pure Synthesis)", Rect(200, 120, 490, 565)).front;
+            var win = Window("Soundscape Mixer (Pure Synthesis)", Rect(200, 100, 490, 595)).front;
             var ctrl = module[\buildUI].value(win.view, (startMuted: false));
             win.onClose = { ctrl[\cleanup].value; };
             CmdPeriod.doOnce({ if(win.isClosed.not) { win.close; }; });
