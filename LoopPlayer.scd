@@ -26,9 +26,10 @@ module = (
                 arg buf = 0, amp = 0.75, tone = 16000,
                     useXfade = 1, xfade = 1.5,
                     runGate = 1, pauseGate = 1, fadeLevel = 1.0,
+                    fadeTime = 1.0,
                     seekPos = 0.0, t_seek = 0;
 
-                var numFrames, bufSR, dur, xf, step;
+                var numFrames, bufSR, dur, xf, step, ft, slewRate;
                 var startEnv, pauseEnv, timerGain, playOn, rate, seekRate;
                 var seekDip, seekTrig, seekMask;
                 var gaplessTargetSec, gaplessTargetFrame, gaplessSig, gaplessPos;
@@ -43,8 +44,10 @@ module = (
                 xf        = xfade.clip(0.05, dur * 0.45);
                 step      = (dur - xf).max(0.1);
 
-                startEnv  = EnvGen.kr(Env.asr(0.06, 1.0, 0.12), runGate, doneAction: 2);
-                pauseEnv  = EnvGen.kr(Env.asr(0.04, 1.0, 0.04), pauseGate);
+                ft        = fadeTime.max(0.02);
+                slewRate  = 1.0 / ft;
+                startEnv  = EnvGen.kr(Env.asr(ft, 1.0, ft, \lin), runGate, doneAction: 2);
+                pauseEnv  = Slew.kr(pauseGate.clip(0.0, 1.0), slewRate, slewRate);
                 timerGain = Lag.kr(fadeLevel.clip(0.0, 1.0), 0.6);
 
                 // De-click dip on seek: fade to 0 in 8ms, jump playhead, fade back in 12ms
@@ -404,8 +407,8 @@ module = (
             };
         };
 
-        stopPlayback = { |statusMsg = "Stopped", notifyAll = false|
-            var synthsToStop, bufsToFree;
+        stopPlayback = { |statusMsg = "Stopped", notifyAll = false, fastFade = false|
+            var synthsToStop, bufsToFree, relTime;
             loadToken = loadToken + 1;
             if(timerTask.notNil) { timerTask.stop; timerTask = nil; };
             isRunning   = false;
@@ -414,6 +417,8 @@ module = (
             trackDurSec = 0.0;
             trackPosSec = 0.0;
 
+            relTime = if(fastFade) { 0.08 } { 1.0 };
+
             synthsToStop = activeSynths.copy;
             if(currentSynth.notNil and: { synthsToStop.includes(currentSynth).not }) {
                 synthsToStop.add(currentSynth);
@@ -421,7 +426,7 @@ module = (
             activeSynths.clear;
             currentSynth = nil;
             synthsToStop.do { |syn|
-                try { syn.set(\runGate, 0); };
+                try { syn.set(\fadeTime, relTime, \runGate, 0); };
             };
 
             bufsToFree = activeBufs.copy;
@@ -431,7 +436,7 @@ module = (
             activeBufs.clear;
             currentBuf = nil;
             if(bufsToFree.notEmpty) {
-                SystemClock.sched(0.25, {
+                SystemClock.sched(relTime + 0.35, {
                     bufsToFree.do { |b| try { b.free; }; };
                     nil;
                 });
@@ -478,28 +483,39 @@ module = (
         };
 
         restartCurrentTrack = {
-            if(isRunning and: { currentSynth.notNil }) {
+            if(isRunning and: { currentBuf.notNil }) {
                 var totalSec = durationMin * 60.0;
-                var wasPaused = isPaused;
-                var syn = currentSynth;
+                var defName = ("loopTrack" ++ currentBuf.numChannels.clip(1, 2)).asSymbol;
+                var oldSynths = activeSynths.copy;
+                var syn;
+
+                if(currentSynth.notNil and: { oldSynths.includes(currentSynth).not }) {
+                    oldSynths.add(currentSynth);
+                };
+                activeSynths.clear;
+                oldSynths.do { |oldSyn|
+                    try { oldSyn.set(\fadeTime, 0.06, \runGate, 0); };
+                };
+
+                syn = Synth(defName, [
+                    \buf,       currentBuf.bufnum,
+                    \amp,       ampVal,
+                    \tone,      toneVal,
+                    \useXfade,  useXfadeVal,
+                    \runGate,   1,
+                    \pauseGate, 1,
+                    \fadeLevel, computeFadeLevel.value(totalSec),
+                    \fadeTime,  1.0,
+                    \seekPos,   0.0
+                ]);
+                currentSynth = syn;
+                activeSynths.add(syn);
+
                 remainingSec = totalSec;
                 trackPosSec  = 0.0;
                 isPaused     = false;
                 isScrubbing  = false;
                 lastSeekTime = Main.elapsedTime;
-
-                if(wasPaused) {
-                    // Jump silently to 00:00 while still muted, then release pauseGate
-                    syn.set(\seekPos, 0.0, \t_seek, 1, \fadeLevel, computeFadeLevel.value(totalSec));
-                    SystemClock.sched(0.015, {
-                        if(isRunning and: { isPaused.not } and: { currentSynth === syn }) {
-                            syn.set(\pauseGate, 1);
-                        };
-                        nil;
-                    });
-                } {
-                    syn.set(\seekPos, 0.0, \t_seek, 1, \pauseGate, 1, \fadeLevel, computeFadeLevel.value(totalSec));
-                };
 
                 updateSeekDisplay.value(0.0, trackDurSec);
                 statusLabel.string = "Playing [" ++ playingCat ++ "]: " ++ playingTitle;
@@ -549,6 +565,7 @@ module = (
                                     \runGate,   1,
                                     \pauseGate, 1,
                                     \fadeLevel, computeFadeLevel.value(totalSec),
+                                    \fadeTime,  1.0,
                                     \seekPos,   0.0
                                 ]);
                                 currentSynth = syn;
@@ -810,7 +827,7 @@ module = (
             },
             cleanup: {
                 if(posOscFunc.notNil) { posOscFunc.free; posOscFunc = nil; };
-                stopPlayback.value("Closed", false);
+                stopPlayback.value("Closed", false, true);
             }
         );
     }

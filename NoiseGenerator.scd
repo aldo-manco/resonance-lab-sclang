@@ -8,7 +8,7 @@ module = (
             arg ampBrown = 0.62, ampPink = 0.14, ampWhite = 0.0,
                 ampRain = 0.0, ampWind = 0.0, ampUnderwater = 0.0,
                 ampOcean = 0.18, ampUniverse = 0.0,
-                masterTone = 2600, masterAmp = 0.75, muted = 0, fadeLevel = 1.0;
+                masterTone = 2600, masterAmp = 0.75, muted = 0, fadeLevel = 1.0, fadeTime = 1.0;
 
             var brown, pink, white;
             var rainMod, rainSheet, rainMist, rainPatter, rain;
@@ -16,7 +16,7 @@ module = (
             var subMod, uwBed, bTrig, bDur, bFreq0, bEnv, bSweep, bFreq, bubbles, underwater;
             var wave1Lfo, wave2Lfo, wave1, wave2, oceanDeep, oceanFoam, ocean;
             var u1, u2, u3, u4, u5, nebula, spaceSub, uRaw, universe;
-            var sig, timerGain;
+            var sig, timerGain, slewRate, playEnv;
 
             // 1. BROWN NOISE (deep -6 dB/oct warmth, DC-free)
             brown = LPF.ar(LeakDC.ar(BrownNoise.ar([1, 1])), 1400) * 0.85;
@@ -87,10 +87,12 @@ module = (
                 + (ocean      * ampOcean.lag(0.35))
                 + (universe   * ampUniverse.lag(0.35));
 
-            // Global warmth filter + Master Volume + Timer Fade + Safety Limiter
+            // Global warmth filter + Master Volume + 1s Start/Stop/Pause/Resume Fade + Timer Fade + Safety Limiter
             timerGain = Lag.kr(fadeLevel.clip(0.0, 1.0), 0.6);
+            slewRate  = 1.0 / fadeTime.max(0.02);
+            playEnv   = Slew.kr((1 - muted).clip(0.0, 1.0), slewRate, slewRate);
             sig = LPF.ar(LeakDC.ar(sig), masterTone.lag(0.35));
-            sig = Limiter.ar(sig * masterAmp.lag(0.15) * (1 - muted).lag(0.08) * timerGain, 0.92);
+            sig = Limiter.ar(sig * masterAmp.lag(0.15) * playEnv * timerGain, 0.92);
 
             Out.ar(0, sig);
         }).add;
@@ -122,7 +124,7 @@ module = (
         activeModeName = "Relax (Default)";
         statusSuffix   = "";
 
-        mixerSynth = Synth(\soundscapeMixer, [\muted, startMuted.asInteger, \fadeLevel, 1.0]);
+        mixerSynth = Synth(\soundscapeMixer, [\muted, 1, \fadeLevel, 1.0, \fadeTime, 1.0]);
 
         formatRemaining = { |sec|
             var s = sec.max(0).round(1).asInteger;
@@ -189,7 +191,7 @@ module = (
             isRunning = false;
             isPaused  = false;
             if(mixerSynth.notNil) {
-                mixerSynth.set(\muted, 1, \fadeLevel, 1.0);
+                mixerSynth.set(\fadeTime, 1.0, \muted, 1);
             };
             remainingSec = durationMin * 60.0;
             statusSuffix = suffix;
@@ -235,7 +237,7 @@ module = (
             isPaused     = false;
             statusSuffix = "";
             if(mixerSynth.notNil) {
-                mixerSynth.set(\muted, 0, \fadeLevel, computeFadeLevel.value(totalSec));
+                mixerSynth.set(\fadeTime, 1.0, \muted, 0, \fadeLevel, computeFadeLevel.value(totalSec));
             };
             refreshModeLabel.value;
             updateTransportButtons.value;
