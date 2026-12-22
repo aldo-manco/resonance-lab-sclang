@@ -99,12 +99,12 @@ module = (
     },
 
     buildUI: { |parent, opts|
-        var sliders, toneSlider, modeLabel, applyPreset;
+        var sliders, toneSlider, volSlider, modeLabel, applyPreset;
         var minDisplay, timeLabel, btnStart, btnPauseResume, btnStop;
         var startMuted, mixerSynth, onStateChange, onStopAll;
         var durationMin, remainingSec, timerTask, isRunning, isPaused;
         var activeModeName, statusSuffix;
-        var formatRemaining, computeFadeLevel, refreshModeLabel, notifyStateChange;
+        var createMixerSynth, formatRemaining, computeFadeLevel, refreshModeLabel, notifyStateChange;
         var updateTransportButtons, refreshDurationLabel, tickTimer;
         var stopSession, startNewSession, handleStart, handleStop, handlePauseResume;
 
@@ -124,7 +124,30 @@ module = (
         activeModeName = "Relax (Default)";
         statusSuffix   = "";
 
-        mixerSynth = Synth(\soundscapeMixer, [\muted, 1, \fadeLevel, 1.0, \fadeTime, 1.0]);
+        createMixerSynth = {
+            var args = [
+                \muted,     1,
+                \fadeLevel, 1.0,
+                \fadeTime,  1.0
+            ];
+            if(sliders.notNil) {
+                args = args ++ [
+                    \ampBrown,      sliders[\brown].value,
+                    \ampPink,       sliders[\pink].value,
+                    \ampWhite,      sliders[\white].value,
+                    \ampRain,       sliders[\rain].value,
+                    \ampWind,       sliders[\wind].value,
+                    \ampUnderwater, sliders[\underwater].value,
+                    \ampOcean,      sliders[\ocean].value,
+                    \ampUniverse,   sliders[\universe].value
+                ];
+            };
+            if(toneSlider.notNil) { args = args ++ [\masterTone, toneSlider.value]; };
+            if(volSlider.notNil)  { args = args ++ [\masterAmp, volSlider.value]; };
+            mixerSynth = Synth(\soundscapeMixer, args);
+        };
+
+        createMixerSynth.value;
 
         formatRemaining = { |sec|
             var s = sec.max(0).round(1).asInteger;
@@ -368,7 +391,7 @@ module = (
             },
             labelWidth: 145);
 
-        EZSlider(parent, 458@24, "Master Volume",
+        volSlider = EZSlider(parent, 458@24, "Master Volume",
             ControlSpec(0, 1.0, \lin, 0.01, 0.75),
             { |ez|
                 if(mixerSynth.notNil) { mixerSynth.set(\masterAmp, ez.value); };
@@ -482,6 +505,11 @@ module = (
 
         (
             isRunning: { isRunning },
+            onServerReady: {
+                if(parent.isClosed.not) {
+                    createMixerSynth.value;
+                };
+            },
             stop: {
                 stopSession.value(" [Stopped]", false);
             },
